@@ -20,8 +20,9 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
+from document_title import extract_first_heading
 from hook_utils import (
-    parse_hook_input, is_file, find_repo_root,
+    parse_hook_input, is_file, find_write_root, project_rel_path, git_ignores,
     DOC_TYPES, SUBDIR_MAP, SUBDIR_TO_KEY, COMPOUND_TYPES, ARC_PATTERN,
 )
 
@@ -53,17 +54,6 @@ def base_id(document_id):
     return re.sub(r"-v\d+(\.\d+)?$", "", document_id)
 
 
-def extract_first_heading(content):
-    """Extract first # heading from markdown content."""
-    if not content:
-        return None
-    for line in content.split("\n", 20)[:20]:
-        m = re.match(r"^#\s+(.+)", line)
-        if m:
-            return m.group(1).strip()
-    return None
-
-
 # --- Main ---
 data = parse_hook_input()
 if not data:
@@ -82,12 +72,24 @@ if not ARC_PATTERN.match(filename):
     sys.exit(0)
 
 # Guard: repo must have docs/manifest.json
-repo_root = find_repo_root(cwd)
+# Found from the file first, so a write into the parent repository's projects
+# from a session in a nested checkout updates the parent's manifest (#1259).
+repo_root = find_write_root(file_path, cwd)
 if not repo_root:
+    sys.exit(0)
+
+# Guard: the file sits in one of the repository's project folders. The project
+# is read from the path below the root, never from the first /projects/ (#1259).
+after_projects = project_rel_path(repo_root, os.path.join(cwd, file_path))
+if not after_projects:
     sys.exit(0)
 
 manifest_path = os.path.join(repo_root, "docs", "manifest.json")
 if not is_file(manifest_path):
+    sys.exit(0)
+
+# Guard: the index can be public, so a document that Git ignores stays out of it.
+if git_ignores(repo_root, f"projects/{after_projects}"):
     sys.exit(0)
 
 # Parse manifest
@@ -96,6 +98,17 @@ try:
         manifest = json.load(f)
 except (OSError, json.JSONDecodeError):
     sys.exit(0)
+if not isinstance(manifest, dict):
+    sys.exit(0)
+
+# An index from an older /arckit:pages repeats table rows from the documents,
+# and a site can be public while its repository is private
+# (GHSA-f8vj-r9wv-68p7). writeManifest() in hook-utils.mjs drops them too.
+graph = manifest.get("dependencyGraph")
+nodes = graph.get("nodes") if isinstance(graph, dict) else None
+for node in nodes.values() if isinstance(nodes, dict) else nodes if isinstance(nodes, list) else []:
+    if isinstance(node, dict):
+        node.pop("controlFields", None)
 
 # Extract file metadata
 doc_type = extract_doc_type(filename)
@@ -105,7 +118,6 @@ new_base_id = base_id(document_id)
 
 # Determine project dir and subdirectory from path
 # Path: .../projects/{NNN-name}/[subdir/]ARC-*.md
-after_projects = file_path.split("/projects/", 1)[1]
 parts = after_projects.split("/")
 project_dir_name = parts[0]  # "001-foo" or "000-global"
 
